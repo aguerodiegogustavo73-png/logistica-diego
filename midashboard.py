@@ -2,48 +2,20 @@
 import pandas as pd
 import pdfplumber
 import re
-import sqlite3 # Esto es lo que nos da la "memoria"
+from streamlit_gsheets import GSheetsConnection
 
-# --- CONFIGURACIÓN DE LA BASE DE DATOS ---
-def crear_db():
-    conn = sqlite3.connect('logistica.db')
-    c = conn.cursor()
-    # Creamos la tabla si no existe
-    c.execute('''CREATE TABLE IF NOT EXISTS facturas 
-                 (fecha TEXT, cuit TEXT, total REAL, archivo TEXT)''')
-    conn.commit()
-    conn.close()
-
-def guardar_en_db(fecha, cuit, total, archivo):
-    conn = sqlite3.connect('logistica.db')
-    c = conn.cursor()
-    # Evitamos duplicados: si el archivo ya se cargó, no lo guardamos de nuevo
-    c.execute("SELECT * FROM facturas WHERE archivo=?", (archivo,))
-    if not c.fetchone():
-        c.execute("INSERT INTO facturas VALUES (?, ?, ?, ?)", (fecha, cuit, total, archivo))
-    conn.commit()
-    conn.close()
-
-def cargar_datos_guardados():
-    conn = sqlite3.connect('logistica.db')
-    df = pd.read_sql_query("SELECT * FROM facturas", conn)
-    conn.close()
-    return df
-
-def borrar_historial():
-    conn = sqlite3.connect('logistica.db')
-    c = conn.cursor()
-    c.execute("DELETE FROM facturas")
-    conn.commit()
-    conn.close()
-
-# --- INICIO DE LA APP ---
+# --- CONFIGURACIÓN DE PÁGINA ---
 st.set_page_config(page_title="Logística Diego PRO", layout="wide")
-crear_db()
 
-st.title("🚀 Sistema Logístico de Diego (Con Memoria)")
+st.title("🚀 Sistema Logístico de Diego (Conectado a Google Sheets)")
 
-# Función de extracción mejorada para tus PDF (ALPHA y ANGELERI) [cite: 8, 9, 22, 95, 96, 102]
+# URL de tu planilla (la que me pasaste)
+spreadsheet_url = "https://docs.google.com/spreadsheets/d/1ffWpnZmZ51eYHbXNHhBOFiyPQGraMa82H3CFlNJ6Pcg/edit#gid=0"
+
+# Crear conexión con Google Sheets
+conn = st.connection("gsheets", type=GSheetsConnection)
+
+# Función de extracción mejorada
 def extraer_datos_diego(archivo_pdf):
     datos = {"Fecha": "No encontrada", "CUIT": "No encontrado", "Total": 0.0}
     try:
@@ -66,37 +38,47 @@ def extraer_datos_diego(archivo_pdf):
         pass
     return datos
 
-# --- INTERFAZ ---
-with st.sidebar:
-    st.header("Opciones")
-    if st.button("🗑️ Borrar todo el historial"):
-        borrar_historial()
-        st.success("Historial borrado")
+# --- CARGAR HISTORIAL EXISTENTE ---
+try:
+    df_historial = conn.read(spreadsheet=spreadsheet_url, usecols=[0,1,2,3])
+    df_historial = df_historial.dropna(how="all")
+except:
+    df_historial = pd.DataFrame(columns=["Fecha", "CUIT", "Total", "Archivo"])
 
-archivos = st.file_uploader("Subí nuevas facturas (PDF)", accept_multiple_files=True, type="pdf")
+# --- INTERFAZ DE CARGA ---
+archivos = st.file_uploader("Subí tus facturas aquí (PDF)", accept_multiple_files=True, type="pdf")
 
 if archivos:
+    nuevos_registros = []
     for arc in archivos:
-        res = extraer_datos_diego(arc)
-        # Guardamos automáticamente en la base de datos
-        guardar_en_db(res["Fecha"], res["CUIT"], res["Total"], arc.name)
-    st.success(f"¡{len(archivos)} archivos procesados y guardados!")
+        # Evitar duplicados revisando el nombre del archivo
+        if arc.name not in df_historial["Archivo"].values:
+            res = extraer_datos_diego(arc)
+            nuevos_registros.append({
+                "Fecha": res["Fecha"],
+                "CUIT": res["CUIT"],
+                "Total": res["Total"],
+                "Archivo": arc.name
+            })
+    
+    if nuevos_registros:
+        df_nuevos = pd.DataFrame(nuevos_registros)
+        df_final = pd.concat([df_historial, df_nuevos], ignore_index=True)
+        # GUARDAR EN GOOGLE SHEETS
+        conn.update(spreadsheet=spreadsheet_url, data=df_final)
+        st.success(f"✅ ¡{len(nuevos_registros)} nuevas facturas guardadas en Google Sheets!")
+        st.rerun()
+    else:
+        st.info("Esos archivos ya fueron cargados anteriormente.")
 
-# MOSTRAR EL HISTORIAL SIEMPRE (Aunque cierres la app)
-df_historial = cargar_datos_guardados()
-
+# --- MOSTRAR TABLA Y KPIs ---
 if not df_historial.empty:
     st.divider()
-    st.subheader("📋 Historial Completo Acumulado")
+    st.subheader("📋 Historial en Google Sheets")
     st.dataframe(df_historial, use_container_width=True)
     
-    # KPIs Rápidos
-    col1, col2 = st.columns(2)
-    col1.metric("Total Acumulado ($)", f"{df_historial['total'].sum():,.2f}")
-    col2.metric("Cantidad de Facturas", len(df_historial))
-
-    # Descarga para Power BI
-    csv = df_historial.to_csv(index=False).encode('utf-8')
-    st.download_button("📥 Descargar Base de Datos para Power BI", data=csv, file_name="historial_logistica.csv")
+    c1, c2 = st.columns(2)
+    c1.metric("Total Acumulado ($)", f"{df_historial['Total'].sum():,.2f}")
+    c2.metric("Facturas Procesadas", len(df_historial))
 else:
-    st.info("Todavía no hay datos guardados. Subí un PDF para empezar.")
+    st.info("La planilla está vacía. Subí tu primer PDF para empezar la base de datos.")
